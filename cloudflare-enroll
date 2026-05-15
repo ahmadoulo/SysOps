@@ -1,0 +1,65 @@
+
+TUNNEL_NAME="VPS4-Senovate"    
+PRIVATE_IP="10.0.0.4"            
+
+# 1. Installer cloudflared
+curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
+sudo dpkg -i cloudflared.deb
+
+# 2. Login (ouvre l'URL dans le navigateur)
+cloudflared tunnel login
+
+# 3. Créer le tunnel
+cloudflared tunnel create $TUNNEL_NAME
+
+# 4. Récupérer l'UUID automatiquement
+TUNNEL_UUID=$(cloudflared tunnel list | grep $TUNNEL_NAME | awk '{print $1}')
+echo "UUID du tunnel : $TUNNEL_UUID"
+
+# 5. Copier les credentials dans /etc/cloudflared/
+sudo mkdir -p /etc/cloudflared
+sudo cp ~/.cloudflared/${TUNNEL_UUID}.json /etc/cloudflared/
+sudo chmod 600 /etc/cloudflared/${TUNNEL_UUID}.json
+
+# 6. Écrire le config.yml
+sudo tee /etc/cloudflared/config.yml << EOF
+tunnel: ${TUNNEL_UUID}
+credentials-file: /etc/cloudflared/${TUNNEL_UUID}.json
+
+warp-routing:
+  enabled: true
+
+ingress:
+  - service: http_status:404
+EOF
+
+# Vérifier
+sudo cat /etc/cloudflared/config.yml
+
+# 7. Déclarer la route IP
+cloudflared tunnel route ip add ${PRIVATE_IP}/32 $TUNNEL_NAME
+
+# Vérifier la route
+cloudflared tunnel route ip show
+
+# 8. Installer et démarrer le service
+sudo cloudflared service install
+sudo systemctl enable cloudflared
+sudo systemctl start cloudflared
+sudo systemctl status cloudflared
+
+# 9. Assigner l'IP virtuelle sur le loopback (CRITIQUE)
+sudo ip addr add ${PRIVATE_IP}/32 dev lo
+
+# Vérifier
+ip addr show lo
+
+# 10. Rendre l'IP persistante au reboot
+sudo tee /etc/network/interfaces.d/cloudflare-warp.conf << EOF
+auto lo:1
+iface lo:1 inet static
+    address ${PRIVATE_IP}
+    netmask 255.255.255.255
+EOF
+
+echo "=== DONE — Tunnel $TUNNEL_NAME ($PRIVATE_IP) déployé ==="
