@@ -14,8 +14,16 @@ LXC_CONF="${LXC_CONF:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lxc.conf}"
 [ -f "$LXC_CONF" ] && source "$LXC_CONF"
 DEFAULT_GW="${DEFAULT_GW:-192.168.1.1}"
 DEFAULT_BRIDGE="${DEFAULT_BRIDGE:-vmbr0}"
-NET_PREFIX="${NET_PREFIX:-192.168.1.}"   # sert à suggérer la prochaine IP libre
+NET_PREFIX="${NET_PREFIX:-192.168.1.}"   # ancien réglage mono-réseau (repli)
 NAME_PREFIX="${NAME_PREFIX:-}"           # préfixe de tes noms de serveurs (optionnel)
+
+# Profils réseau (un par subnet) : "nom|bridge|passerelle|réseau/CIDR|vlan"
+# À définir dans lxc.conf. Sans NETWORKS, un profil unique est construit
+# à partir de DEFAULT_BRIDGE / DEFAULT_GW / NET_PREFIX.
+if ! declare -p NETWORKS &>/dev/null || [ "${#NETWORKS[@]}" -eq 0 ]; then
+  NETWORKS=("défaut|${DEFAULT_BRIDGE}|${DEFAULT_GW}|${NET_PREFIX}0/24|")
+fi
+
 BASE_URL="https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/ct"
 CREDS_DIR="/root/lxc-credentials"
 DNS="${DNS:-1.1.1.1}"
@@ -24,11 +32,13 @@ FW="${FW:-0}"
 # Variables remplies par lxc_init
 CTID=""; HOST=""; IP=""; GW=""; BR=""; VLAN=""
 CLIENT=""; CLIENT_UC=""; CLIENT_LC=""
+NET_NAME=""; NET_CIDR=""; PROFILE=""
 RAM="${RAM:-}"; DISK="${DISK:-}"; CORES="${CORES:-}"
 INTERACTIVE=0
 SUMMARY_EXTRA=""
 
 die() { echo "ERREUR : $*" >&2; exit 1; }
+warn() { echo "ATTENTION : $*" >&2; }
 
 # ---------- Validateurs -------------------------------------------------------
 valid_ip4() {
@@ -47,14 +57,66 @@ ip_used()   { grep -rqE "ip=${1%/*}/" /etc/pve/lxc/ /etc/pve/qemu-server/ 2>/dev
 ct_exists() { pct status "$1" &>/dev/null || [ -e "/etc/pve/qemu-server/$1.conf" ]; }
 bridge_ok() { grep -qE "^iface $1\b" /etc/network/interfaces 2>/dev/null; }
 
+# ---------- Calcul réseau -----------------------------------------------------
+ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (10#$a << 24) + (10#$b << 16) + (10#$c << 8) + 10#$d )); }
+int2ip() { local n=$1; echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))"; }
+# ip_in_cidr <ip[/masque]> <réseau/CIDR> : l'IP appartient-elle à ce réseau ?
+ip_in_cidr() {
+  local ip=${1%/*} net=${2%/*} m=${2#*/} mask
+  mask=$(( (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF ))
+  (( ($(ip2int "$ip") & mask) == ($(ip2int "$net") & mask) ))
+}
+# default_gw <réseau/CIDR ou IP/CIDR> : passerelle par défaut = adresse du réseau + 254
+# (pour un /24 : x.x.x.254 ; pour un masque plus petit, dernière adresse utilisable)
+default_gw() {
+  local net=${1%/*} m=${1#*/} mask base last cand
+  mask=$(( (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF ))
+  base=$(( $(ip2int "$net") & mask )); last=$(( base | (~mask & 0xFFFFFFFF) ))
+  cand=$(( base + 254 )); if (( cand >= last )); then cand=$(( last - 1 )); fi
+  int2ip "$cand"
+}
+# net_field <0-4> "<profil>" : 0 nom, 1 bridge, 2 passerelle, 3 réseau/CIDR, 4 vlan
+net_field() { local f; IFS='|' read -ra f <<<"$2"; echo "${f[$1]:-}"; }
+# net_gw "<profil>" : passerelle du profil (champ vide = .254 du subnet)
+net_gw() { local g; g=$(net_field 2 "$1"); if [ -n "$g" ]; then echo "$g"; else default_gw "$(net_field 3 "$1")"; fi; }
+# profile_for_ip <ip> : affiche le profil dont le réseau contient l'IP
+profile_for_ip() {
+  local p
+  for p in "${NETWORKS[@]}"; do
+    if ip_in_cidr "$1" "$(net_field 3 "$p")"; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+# Prochaine IP libre du réseau <réseau/CIDR> (plus haute IP utilisée + 1, hors passerelle)
+suggest_ip() {
+  local cidr=$1 gw=${2:-} net m mask base last max=0 u ip
+  net=${cidr%/*}; m=${cidr#*/}
+  mask=$(( (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF ))
+  base=$(( $(ip2int "$net") & mask )); last=$(( base | (~mask & 0xFFFFFFFF) ))
+  while read -r ip; do
+    valid_ip4 "$ip" || continue
+    u=$(ip2int "$ip")
+    if (( u > base && u < last && u > max )); then max=$u; fi
+  done < <(grep -rhoE 'ip=[0-9]{1,3}(\.[0-9]{1,3}){3}/' /etc/pve/lxc /etc/pve/qemu-server 2>/dev/null \
+           | sed -E 's/^ip=//; s#/$##' || true)
+  if (( max > 0 && max + 1 < last )); then
+    if [ -z "$gw" ] || (( max + 1 != $(ip2int "$gw") )); then
+      echo "$(int2ip $((max + 1)))/${m}"
+    fi
+  fi
+}
+
 v_client() { [[ $1 =~ ^[A-Za-z0-9]{1,12}$ ]]; }
 v_host()   { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; }
 v_ctid()   { [[ $1 =~ ^[0-9]{3,9}$ ]] && ! ct_exists "$1"; }
 v_ip()     { valid_cidr "$1" && ! ip_used "$1"; }
+v_ip_net() { v_ip "$1" && ip_in_cidr "$1" "$NET_CIDR"; }
 v_gw()     { valid_ip4 "$1"; }
 v_bridge() { bridge_ok "$1"; }
 v_vlan()   { [[ -z $1 ]] || { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 4094 )); }; }
 v_num()    { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 )); }
+v_netchoice() { [[ $1 =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= ${#NETWORKS[@]} )); }
 v_yn()     { [[ ${1,,} =~ ^(y|yes|n|no|o|oui)$ ]]; }
 v_any()    { return 0; }
 
@@ -72,31 +134,51 @@ ask() {
   done
 }
 
-# Prochaine IP libre : plus haut dernier octet utilisé sur NET_PREFIX, + 1
-suggest_ip() {
-  local max=0 o
-  while read -r o; do
-    [[ $o =~ ^[0-9]+$ ]] || continue
-    if (( o > max )); then max=$o; fi
-  done < <(grep -rhoE "ip=${NET_PREFIX//./\\.}[0-9]+/" /etc/pve/lxc /etc/pve/qemu-server 2>/dev/null \
-           | sed -E 's/.*\.([0-9]+)\//\1/' || true)
-  if (( max > 0 && max < 253 )); then echo "${NET_PREFIX}$((max + 1))/24"; fi
-}
-
 lxc_preflight() {
   [ "$(id -u)" -eq 0 ] || die "à lancer en root sur le nœud Proxmox."
   command -v pct >/dev/null || die "commande 'pct' introuvable (pas un nœud Proxmox ?)."
   command -v openssl >/dev/null || die "openssl introuvable."
 }
 
+# Choix du réseau (interactif) : remplit PROFILE, NET_NAME, NET_CIDR
+choose_network() {
+  local i=1 p choice
+  if [ "${#NETWORKS[@]}" -eq 1 ]; then
+    PROFILE=${NETWORKS[0]}
+  else
+    echo "Réseaux disponibles :"
+    for p in "${NETWORKS[@]}"; do
+      printf '  %d) %-14s %-18s gw %-15s bridge %s%s\n' "$i" "$(net_field 0 "$p")" "$(net_field 3 "$p")" \
+        "$(net_gw "$p")" "$(net_field 1 "$p")" "$([ -n "$(net_field 4 "$p")" ] && echo " vlan $(net_field 4 "$p")")"
+      i=$((i + 1))
+    done
+    ask choice "Réseau (numéro)" "1" v_netchoice "Numéro entre 1 et ${#NETWORKS[@]}."
+    PROFILE=${NETWORKS[$((choice - 1))]}
+  fi
+  NET_NAME=$(net_field 0 "$PROFILE"); NET_CIDR=$(net_field 3 "$PROFILE")
+}
+
 # ---------- Saisie commune ----------------------------------------------------
 # Utilise : NAME_SUFFIX (ex: REDIS), DEF_RAM, DEF_DISK, DEF_CORES
 #   sans argument            → mode interactif
-#   <CTID> <HOSTNAME> <IP/CIDR> [GW] [BRIDGE] [VLAN] → mode arguments
+#   <CTID> <HOSTNAME> <IP/CIDR> [GW] [BRIDGE] [VLAN] → mode arguments (GW vide = .254 du subnet)
+#     (GW, bridge et VLAN sont déduits du réseau de l'IP si elle correspond
+#      à un profil NETWORKS ; sinon ils sont obligatoires)
 lxc_init() {
   lxc_preflight
   if [ $# -ge 3 ]; then
-    CTID=$1; HOST=$2; IP=$3; GW=${4:-$DEFAULT_GW}; BR=${5:-$DEFAULT_BRIDGE}; VLAN=${6:-}
+    CTID=$1; HOST=$2; IP=$3; GW=${4:-}; BR=${5:-}; VLAN=${6:-}
+    PROFILE=""
+    if valid_cidr "$IP"; then PROFILE=$(profile_for_ip "$IP" || true); fi
+    if [ -n "$PROFILE" ]; then
+      [ -n "$GW" ]   || GW=$(net_gw "$PROFILE")
+      [ -n "$BR" ]   || BR=$(net_field 1 "$PROFILE")
+      [ -n "$VLAN" ] || VLAN=$(net_field 4 "$PROFILE")
+      NET_NAME=$(net_field 0 "$PROFILE"); NET_CIDR=$(net_field 3 "$PROFILE")
+    elif [ -z "$BR" ]; then
+      die "l'IP ${IP} ne correspond à aucun réseau de lxc.conf (NETWORKS). Précise le bridge : ${0##*/} <CTID> <HOSTNAME> <IP/CIDR> \"\" <BRIDGE> [VLAN]  (passerelle vide = .254 du subnet)"
+    fi
+    if [ -z "$GW" ] && valid_cidr "$IP"; then GW=$(default_gw "$IP"); fi
   elif [ $# -eq 0 ] && [ -t 0 ]; then
     INTERACTIVE=1
     echo "=== Déploiement LXC : ${APP_LABEL} ==="
@@ -105,10 +187,12 @@ lxc_init() {
     ask HOST "Nom du serveur" "${NAME_PREFIX}${CLIENT_UC}${NAME_SUFFIX}PROD" v_host \
         "Lettres, chiffres et tirets uniquement (pas de '_')."
     ask CTID "CTID" "$(pvesh get /cluster/nextid 2>/dev/null || true)" v_ctid "CTID invalide ou déjà utilisé."
-    ask IP "IP/CIDR (ex: 192.168.1.47/24)" "$(suggest_ip)" v_ip "IP invalide, ou déjà assignée à un guest Proxmox."
-    ask GW "Passerelle" "$DEFAULT_GW" v_gw "Adresse IPv4 invalide."
-    ask BR "Bridge" "$DEFAULT_BRIDGE" v_bridge "Bridge introuvable dans /etc/network/interfaces."
-    ask VLAN "VLAN (vide = aucun)" "" v_vlan "VLAN entre 1 et 4094."
+    choose_network
+    ask IP "IP/CIDR dans ${NET_CIDR}" "$(suggest_ip "$NET_CIDR" "$(net_gw "$PROFILE")")" v_ip_net \
+        "IP invalide, déjà assignée à un guest Proxmox, ou hors du réseau ${NET_CIDR}."
+    ask GW "Passerelle" "$(net_gw "$PROFILE")" v_gw "Adresse IPv4 invalide."
+    ask BR "Bridge" "$(net_field 1 "$PROFILE")" v_bridge "Bridge introuvable dans /etc/network/interfaces."
+    ask VLAN "VLAN (vide = aucun)" "$(net_field 4 "$PROFILE")" v_vlan "VLAN entre 1 et 4094."
     ask RAM "RAM (MiB)" "${RAM:-$DEF_RAM}" v_num "Nombre entier requis."
     ask DISK "Disque (Go)" "${DISK:-$DEF_DISK}" v_num "Nombre entier requis."
     ask CORES "Cœurs CPU" "${CORES:-$DEF_CORES}" v_num "Nombre entier requis."
@@ -125,9 +209,21 @@ lxc_validate() {
   valid_cidr "$IP"    || die "IP '$IP' invalide (format CIDR attendu, ex: 192.168.1.46/24)."
   if ip_used "$IP"; then die "${IP%/*} est déjà assignée à un guest Proxmox."; fi
   v_gw "$GW"          || die "passerelle '$GW' invalide."
+  ip_in_cidr "$GW" "$IP" || die "la passerelle $GW n'est pas dans le même réseau que $IP : vérifie l'IP et la passerelle."
   v_bridge "$BR"      || die "bridge '$BR' introuvable dans /etc/network/interfaces."
   v_vlan "$VLAN"      || die "VLAN '$VLAN' invalide."
   v_num "$RAM" && v_num "$DISK" && v_num "$CORES" || die "RAM/DISK/CORES doivent être des entiers."
+
+  # Cohérence avec le profil réseau connu pour cette IP (avertissement seulement)
+  PROFILE=$(profile_for_ip "$IP" || true)
+  if [ -n "$PROFILE" ]; then
+    NET_NAME=$(net_field 0 "$PROFILE"); NET_CIDR=$(net_field 3 "$PROFILE")
+    [ "$BR" = "$(net_field 1 "$PROFILE")" ] || warn "bridge '$BR' différent de celui du réseau ${NET_NAME} ($(net_field 1 "$PROFILE"))."
+    [ "$GW" = "$(net_gw "$PROFILE")" ] || warn "passerelle '$GW' différente de celle du réseau ${NET_NAME} ($(net_gw "$PROFILE"))."
+  else
+    warn "${IP%/*} n'appartient à aucun réseau défini dans lxc.conf (NETWORKS)."
+  fi
+
   IPONLY=${IP%/*}
   HOST_LC=${HOST,,}                       # le community-script force les minuscules
   CREDS="${CREDS_DIR}/${HOST}.txt"
@@ -139,7 +235,7 @@ lxc_confirm() {
   echo "---------------- Récapitulatif ----------------"
   echo " Application : ${APP_LABEL}"
   echo " Nom         : $HOST (CTID $CTID)"
-  echo " Réseau      : $IP gw $GW | $BR${VLAN:+ vlan $VLAN} | DNS $DNS"
+  echo " Réseau      : ${NET_NAME:+[$NET_NAME] }$IP gw $GW | $BR${VLAN:+ vlan $VLAN} | DNS $DNS"
   echo " Ressources  : ${CORES} cœur(s), ${RAM} MiB, ${DISK} Go"
   [ -n "$SUMMARY_EXTRA" ] && printf '%s\n' "$SUMMARY_EXTRA"
   echo "-----------------------------------------------"
@@ -187,6 +283,7 @@ lxc_creds_open() {
     echo "ctid=${CTID}"
     echo "hostname=${HOST}"
     echo "ip=${IPONLY}"
+    echo "network=${NET_NAME:-?}"
     echo "bridge=${BR}${VLAN:+ (vlan ${VLAN})}"
   } > "$CREDS"
 }

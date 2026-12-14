@@ -1,7 +1,15 @@
 # Copie ce fichier en "lxc.conf" (même dossier) et adapte-le à ton infra.
 # lxc.conf est dans .gitignore : il ne sera jamais poussé sur GitHub.
-DEFAULT_GW="192.168.1.1"
-DEFAULT_BRIDGE="vmbr0"
-NET_PREFIX="192.168.1."
-NAME_PREFIX=""
+
+# Un profil par subnet : "nom|bridge|passerelle|réseau/CIDR|vlan"
+# - passerelle vide = .254 du subnet (cas général) ; vlan vide = aucun.
+# Le script choisit bridge et passerelle d'après l'IP, et refuse une IP hors
+# du réseau choisi.
+NETWORKS=(
+  "lan-a|vmbr3||192.168.10.0/24|"
+  "lan-b|vmbr4||192.168.20.0/24|"
+  "lan-c|vmbr5||192.168.30.0/24|"
+)
+
+NAME_PREFIX=""        # préfixe de tes noms de serveurs (optionnel)
 # DNS="1.1.1.1"
