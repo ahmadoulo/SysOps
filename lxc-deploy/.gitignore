@@ -1,0 +1,5 @@
+# Configuration locale et identifiants : ne jamais versionner
+lxc.conf
+lxc-credentials/
+*.creds
+*.txt

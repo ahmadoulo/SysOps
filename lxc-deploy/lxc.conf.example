@@ -1,0 +1,7 @@
+# Copie ce fichier en "lxc.conf" (même dossier) et adapte-le à ton infra.
+# lxc.conf est dans .gitignore : il ne sera jamais poussé sur GitHub.
+DEFAULT_GW="192.168.1.1"
+DEFAULT_BRIDGE="vmbr0"
+NET_PREFIX="192.168.1."
+NAME_PREFIX=""
+# DNS="1.1.1.1"
