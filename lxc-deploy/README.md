@@ -17,7 +17,7 @@ chmod +x *.sh
 ```bash
 ./lxc-redis.sh      # interactif
 ./lxc-postgres.sh   # interactif
-./lxc-debian.sh     # interactif
+./lxc-debian.sh     # interactif (SSH root et Docker en option)
 
 # ou avec arguments : <CTID> <HOSTNAME> <IP/CIDR> [GATEWAY] [BRIDGE] [VLAN]
 ./lxc-redis.sh 153 ACMEREDISPROD 192.168.1.48/24
